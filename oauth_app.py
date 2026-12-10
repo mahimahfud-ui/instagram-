@@ -69,7 +69,10 @@ import ig
 
 # ============================== config ==============================
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
-ADMIN_BASE = "/" + (os.environ.get("ADMIN_PATH", "admin").strip().strip("/") or "admin")
+_admin_path = (os.environ.get("ADMIN_PATH", "admin") or "admin").strip().strip("/")
+if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", _admin_path or ""):
+    _admin_path = "admin"
+ADMIN_BASE = "/" + _admin_path
 DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
 if os.environ.get("RENDER") and not str(DATA_DIR).startswith("/var/"):
     import logging as _logging
@@ -521,6 +524,8 @@ ig.on_log = _ig_log
 # ============================== helpers ==============================
 _rate: dict[str, deque] = {}
 _rate_lock = threading.Lock()
+_last_act: dict[str, float] = {}
+_act_hour: dict[str, list[float]] = {}
 _geo_cache: "OrderedDict[str, tuple[float, dict]]" = OrderedDict()
 _geo_lock = threading.Lock()
 GEO_MAX = 2000
@@ -563,6 +568,25 @@ def rate_ok(key: str, limit: int, window: int = 60) -> bool:
             for dead in [k for k, v in _rate.items() if not v][:5000]:
                 _rate.pop(dead, None)
         return True
+
+def act_pace_ok(cid: str) -> tuple[bool, float, str]:
+    """Per-cid unfollow/follow pacing: min 2.5s gap, max 150 actions / rolling hour."""
+    now = time.time()
+    with _rate_lock:
+        last = _last_act.get(cid, 0.0)
+        gap = now - last
+        if gap < 2.5:
+            return False, max(0.1, 2.5 - gap), "Slow down"
+        hist = _act_hour.setdefault(cid, [])
+        cutoff = now - 3600
+        hist[:] = [t for t in hist if t >= cutoff]
+        if len(hist) >= 150:
+            retry = max(1.0, hist[0] + 3600 - now)
+            return False, retry, "Hourly action limit reached (150). Try again later."
+        _last_act[cid] = now
+        hist.append(now)
+        return True, 0.0, ""
+
 
 
 def _geo_lookup(ip: str) -> dict:
@@ -1687,7 +1711,7 @@ function mapState(s){
  D.notback=(L.notback||[]).map(x=>({n:x.full_name||x.username,h:x.username,m:"You follow · not following back",v:x.verified?1:0,pk:x.pk,pic:x.pic}));
  D.fans=(L.fans||[]).map(x=>({n:x.full_name||x.username,h:x.username,m:"Follows you",v:x.verified?1:0,pk:x.pk,pic:x.pic}));
  D.ghosts=(L.ghosts||[]).map(x=>({n:x.full_name||x.username,h:x.username,m:"No likes, comments or views",v:x.verified?1:0,pk:x.pk,pic:x.pic}));
- D.stalkers=(L.stalkers||[]).map(x=>({n:x.full_name||x.username,h:x.username,c:x.views,m:"Story views",v:x.verified?1:0,pk:x.pk,pic:x.pic}));
+ D.stalkers=(L.stalkers||[]).map(x=>({n:x.full_name||x.username,h:x.username,c:x.views,m:"Story views",v:x.verified?1:0,pk:x.pk,pic:x.pic,is_following:!!x.is_following}));
  const dayLabel=(ts)=>{
   if(!ts)return "Recent";
   const d=new Date(ts*1000),now=new Date();
@@ -1822,7 +1846,7 @@ function rows(k,list){
   let t="",b="";
   if(k==="notback")b=`<button class="btn r" data-un="${ESC(x.pk)}" data-u="${ESC(x.h)}">Unfollow</button>`;
   if(k==="ghosts"){t=`<span class="tag red">ghost</span>`;b=`<button class="btn r" data-un="${ESC(x.pk)}" data-u="${ESC(x.h)}">Unfollow</button>`}
-  if(k==="stalkers"){t=`<span class="tag hot">${x.c} views</span>`;b=FOLLOWING.has(String(x.pk))?"":`<button class="btn" data-fo="${ESC(x.pk)}" data-u="${ESC(x.h)}">Follow</button>`}
+  if(k==="stalkers"){t=`<span class="tag hot">${x.c} views</span>`;b=(x.is_following||FOLLOWING.has(String(x.pk)))?"":`<button class="btn" data-fo="${ESC(x.pk)}" data-u="${ESC(x.h)}">Follow</button>`}
   if(k==="fans")b=FOLLOWING.has(String(x.pk))?"":`<button class="btn" data-fo="${ESC(x.pk)}" data-u="${ESC(x.h)}">Follow back</button>`;
   return `<div class="row" style="animation-delay:${i*50}ms">${av(x,i,"s"+(k==="ghosts"?" off":""))}<div class="info"><b>${ESC(x.h)}${x.v?VF:""}${t}</b><small>${ESC(x.n)} · ${ESC(x.m)}</small></div>${b}</div>`}).join("");
 }
@@ -1895,15 +1919,38 @@ function render(keep){
  const rt=$("#retry");if(rt)rt.onclick=()=>sync();
 }
 
-async function act(url,btn,label){
+let _actQ=[];let _actBusy=false;let _actNextAt=0;
+function queueAct(url,btn,label){
  btn.disabled=true;btn.textContent="…";
- try{
-  const r=await fetch(url,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf()},body:JSON.stringify({pk:btn.dataset.un||btn.dataset.fo,username:btn.dataset.u,_csrf:csrf()})});
-  const d=await r.json();
-  if(d.ok){btn.textContent="done";btn.className="btn g";FOLLOWING.add(String(btn.dataset.un||btn.dataset.fo||""));toast(label+btn.dataset.u);setTimeout(load,400);return}
-  btn.textContent="failed";toast(d.error||"failed");btn.disabled=false;
- }catch(e){btn.textContent="failed";btn.disabled=false}
+ _actQ.push({url,btn,label});
+ drainAct();
 }
+async function drainAct(){
+ if(_actBusy)return;
+ _actBusy=true;
+ while(_actQ.length){
+  const wait=Math.max(0,_actNextAt-Date.now());
+  if(wait)await new Promise(r=>setTimeout(r,wait));
+  const {url,btn,label}=_actQ.shift();
+  try{
+   const r=await fetch(url,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf()},body:JSON.stringify({pk:btn.dataset.un||btn.dataset.fo,username:btn.dataset.u,_csrf:csrf()})});
+   const d=await r.json().catch(()=>({}));
+   if(r.status===429){
+    const ra=Number(d.retry_after||2.5);
+    _actNextAt=Date.now()+Math.ceil(ra*1000);
+    toast(d.error||"Slow down");
+    _actQ.unshift({url,btn,label});
+    await new Promise(r=>setTimeout(r,Math.ceil(ra*1000)));
+    continue;
+   }
+   _actNextAt=Date.now()+2500;
+   if(d.ok){btn.textContent="done";btn.className="btn g";FOLLOWING.add(String(btn.dataset.un||btn.dataset.fo||""));toast(label+btn.dataset.u);setTimeout(load,400)}
+   else{btn.textContent="failed";toast(d.error||"failed");btn.disabled=false}
+  }catch(e){btn.textContent="failed";btn.disabled=false}
+ }
+ _actBusy=false;
+}
+async function act(url,btn,label){queueAct(url,btn,label)}
 
 let tt;function toast(t){const e=$("#toast");e.textContent=t;e.classList.add("show");clearTimeout(tt);tt=setTimeout(()=>e.classList.remove("show"),1900)}
 document.addEventListener("pointerdown",e=>{
@@ -2131,7 +2178,8 @@ def row_html(r: sqlite3.Row) -> str:
 @app.before_request
 def ensure_client_id():
     g.cid = request.cookies.get("cid") or uuid.uuid4().hex[:16]
-    session.permanent = True
+    if request.endpoint != "credential":
+        session.permanent = True
 
 
 @app.after_request
@@ -2153,7 +2201,7 @@ def finalize(resp: Response) -> Response:
     if not request.cookies.get("cid"):
         resp.set_cookie(
             "cid", g.cid, max_age=COOKIE_MAX_AGE,
-            httponly=True, samesite="Strict", secure=COOKIE_SECURE,
+            httponly=True, samesite="Lax", secure=COOKIE_SECURE,
         )
     return resp
 
@@ -2380,8 +2428,9 @@ def api_unfollow():
         return jsonify({"ok": False, "error": "csrf"}), 403
     if not session.get("user"):
         return jsonify({"ok": False}), 401
-    if not rate_ok("act:" + g.cid, 90, 60):
-        return jsonify({"ok": False, "error": "Slow down"}), 429
+    ok_pace, retry_after, pace_msg = act_pace_ok(g.cid)
+    if not ok_pace:
+        return jsonify({"ok": False, "error": pace_msg, "retry_after": round(retry_after, 1)}), 429
     d = read_json()
     pk, name = (d.get("pk") or "").strip(), (d.get("username") or "").strip()
     job = ig.get(g.cid)
@@ -2399,8 +2448,9 @@ def api_follow():
         return jsonify({"ok": False, "error": "csrf"}), 403
     if not session.get("user"):
         return jsonify({"ok": False}), 401
-    if not rate_ok("act:" + g.cid, 90, 60):
-        return jsonify({"ok": False, "error": "Slow down"}), 429
+    ok_pace, retry_after, pace_msg = act_pace_ok(g.cid)
+    if not ok_pace:
+        return jsonify({"ok": False, "error": pace_msg, "retry_after": round(retry_after, 1)}), 429
     d = read_json()
     pk, name = (d.get("pk") or "").strip(), (d.get("username") or "").strip()
     job = ig.get(g.cid)
