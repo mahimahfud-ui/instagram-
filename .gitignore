@@ -11,3 +11,5 @@ insight.log*
 .venv/
 venv/
 .env
+*.log
+.venv*/

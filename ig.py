@@ -40,9 +40,40 @@ CODE_TIMEOUT = int(os.environ.get("IG_CODE_TIMEOUT", "600") or 600)
 
 _jobs: dict[str, "Job"] = {}
 _jobs_lock = threading.Lock()
+JOB_TTL = int(os.environ.get("IG_JOB_TTL", "1800") or 1800)
+_reaper_started = False
+CONTINUE = "continue"
 
 on_state = None   # fn(cid, fields: dict) — wired by the app
 on_log = None     # fn(text: str, level: str)
+
+
+def _reap_forever() -> None:
+    while True:
+        time.sleep(120)
+        now = time.time()
+        with _jobs_lock:
+            for cid, job in list(_jobs.items()):
+                if not job.alive and now - job.last_seen > JOB_TTL:
+                    job._data = {}
+                    _jobs.pop(cid, None)
+        for f in IG_DIR.glob("*.json"):
+            try:
+                if now - f.stat().st_mtime > 14 * 86400:
+                    f.unlink()
+            except OSError:
+                pass
+
+
+def _ensure_reaper() -> None:
+    global _reaper_started
+    if _reaper_started:
+        return
+    _reaper_started = True
+    threading.Thread(target=_reap_forever, daemon=True).start()
+
+
+_ensure_reaper()
 
 BAD_PASSWORD = "Sorry, your password was incorrect. Please double-check your password."
 BAD_USER = ("The username you entered doesn't belong to an account. "
@@ -90,6 +121,7 @@ class Job:
         self.choice = ""
         self.cl: Client | None = None
         self.started = time.time()
+        self.last_seen = time.time()
         self._cv = threading.Condition()
         self._verdict = ""
         self._code: str | None = None
@@ -100,6 +132,7 @@ class Job:
 
     # ---------- state ----------
     def _push(self, **extra) -> None:
+        self.last_seen = time.time()
         payload = {"phase": self.phase, "error": self.error,
                    "notice": self.notice, "choice": self.choice}
         payload.update(extra)
@@ -107,8 +140,7 @@ class Job:
 
     def _set_verdict(self, value: str) -> None:
         with self._cv:
-            if not self._verdict:
-                self._verdict = value
+            self._verdict = value
             self._cv.notify_all()
 
     def wait_verdict(self, timeout: float) -> str:
@@ -136,6 +168,7 @@ class Job:
 
     # ---------- code handoff ----------
     def submit_code(self, code: str) -> None:
+        self.last_seen = time.time()
         with self._cv:
             self._code = (code or "").strip()
             self._cv.notify_all()
@@ -156,7 +189,7 @@ class Job:
         code = self._wait_code()
         self.phase = "login"
         self._push()
-        return code
+        return code or CONTINUE
 
     # ---------- lifecycle ----------
     def start(self) -> None:
@@ -226,17 +259,16 @@ class Job:
         _log(f"verification needed for {self.username}: {msg}", "warning")
 
         code = self._wait_code()
-        if not code:
-            self._fail("challenge", "No code entered — try again.")
-            return
-
+        # empty / continue = approve-in-app flow (plain login, no verification_code)
         self.phase = "login"
         self.error = ""
+        with self._cv:
+            self._verdict = ""
         self._push()
         try:
             if not self.cl:
                 raise LoginRequired("no client")
-            self._call_login(self.cl, code)
+            self._call_login(self.cl, code or "")
             self._dump()
             self.phase = "ready"
             self._push()
@@ -248,7 +280,7 @@ class Job:
             self._fail("challenge", f"Code rejected: {type(exc).__name__}")
 
     def _call_login(self, cl: Client, code: str = ""):
-        if code:
+        if code and code != CONTINUE:
             try:
                 return cl.login(self.username, self.password, verification_code=code)
             except TypeError:
@@ -257,7 +289,7 @@ class Job:
 
     def _login(self, cl: Client) -> None:
         last_exc: Exception | None = None
-        for _ in range(3):
+        for attempt in range(3):
             try:
                 self._call_login(cl)
                 return
@@ -291,9 +323,21 @@ class Job:
                 code = self._wait_code(900)
                 self.phase = "login"
                 self.notice = ""
+                with self._cv:
+                    self._verdict = ""
                 self._push()
                 self._call_login(cl, code)
                 return
+            except Exception as exc:
+                if WAIT_ERRORS and isinstance(exc, WAIT_ERRORS):
+                    last_exc = exc
+                    if attempt < 2:
+                        time.sleep(5)
+                        continue
+                    raise
+                raise
+        if last_exc:
+            raise last_exc
         raise ChallengeRequired(f"challenge after retries: {last_exc}")
 
     # ---------- data ----------
@@ -356,16 +400,17 @@ class Job:
         }
 
     def sync(self, full: bool = False) -> dict:
+        self.last_seen = time.time()
         with self._lock:
             if self._syncing or not self.cl:
                 return self._data
             self._syncing = True
+            prev = dict(self._data) if self._data else {}
         try:
             if self.phase == "ready":
                 self.phase = "sync"
                 self._push()
             data = self._fetch()
-            prev = self._data or {}
             events = list(prev.get("events") or [])
             now = int(time.time())
 
@@ -387,7 +432,8 @@ class Job:
 
             data["events"] = events[:250]
             data["synced_at"] = now
-            self._data = data
+            with self._lock:
+                self._data = data
             self.phase = "ready"
             self.error = ""
             self.notice = "" if data.get("engaged_ok") else (
@@ -440,6 +486,10 @@ class Job:
             if u:
                 stalkers.append({**u, "views": n})
 
+        shown_notback = notback[:400]
+        shown_fans = fans[:200]
+        shown_ghosts = ghosts[:300]
+        shown_activity = (d.get("events") or [])[:150]
         return {
             "phase": self.phase,
             "error": self.error,
@@ -456,17 +506,25 @@ class Job:
                 "stalkers": len(stalkers),
                 "mutual": len(mutual),
             },
+            "lists_meta": {
+                "notback": [len(shown_notback), len(notback)],
+                "fans": [len(shown_fans), len(fans)],
+                "ghosts": [len(shown_ghosts), len(ghosts)],
+                "stalkers": [len(stalkers), len(stalkers)],
+                "activity": [len(shown_activity), len(d.get("events") or [])],
+            },
             "lists": {
-                "notback": notback[:400],
-                "fans": fans[:200],
-                "ghosts": ghosts[:300],
+                "notback": shown_notback,
+                "fans": shown_fans,
+                "ghosts": shown_ghosts,
                 "stalkers": stalkers,
-                "activity": (d.get("events") or [])[:150],
+                "activity": shown_activity,
             },
         }
 
     # ---------- actions ----------
     def unfollow(self, pk: str, username: str) -> tuple[bool, str]:
+        self.last_seen = time.time()
         if not self.cl or self.phase != "ready":
             return False, "Not logged in"
         try:
@@ -484,6 +542,7 @@ class Job:
         return bool(ok), "" if ok else "Already unfollowed"
 
     def follow(self, pk: str, username: str) -> tuple[bool, str]:
+        self.last_seen = time.time()
         if not self.cl or self.phase != "ready":
             return False, "Not logged in"
         try:
@@ -491,16 +550,31 @@ class Job:
         except Exception as exc:
             return False, type(exc).__name__
         if ok:
+            need_sync = False
             with self._lock:
-                self._data.setdefault("following", {})[str(pk)] = {
-                    "pk": str(pk), "username": username[:60], "full_name": "",
-                    "pic": "", "verified": False,
-                }
+                d = self._data or {}
+                person = None
+                for key in ("followers", "following"):
+                    u = (d.get(key) or {}).get(str(pk))
+                    if u:
+                        person = dict(u)
+                        break
+                if not person:
+                    person = {
+                        "pk": str(pk), "username": username[:60], "full_name": "",
+                        "pic": "", "verified": False,
+                    }
+                    need_sync = True
+                else:
+                    person["username"] = person.get("username") or username[:60]
+                self._data.setdefault("following", {})[str(pk)] = person
                 self._data.setdefault("events", []).insert(
                     0, {"kind": "followed", "ts": int(time.time()),
                         "text": f"You followed {username}"})
                 snap = self.public()
             self._push(payload=snap)
+            if need_sync:
+                threading.Thread(target=self.sync, daemon=True).start()
         return bool(ok), "" if ok else "Already following"
 
 
