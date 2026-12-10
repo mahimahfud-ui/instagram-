@@ -3,7 +3,7 @@ services:
     name: insight
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn --workers 1 --threads 8 --timeout 180 --bind 0.0.0.0:$PORT app:app
+    startCommand: gunicorn --workers 1 --threads 16 --timeout 180 --bind 0.0.0.0:$PORT app:app
     healthCheckPath: /healthz
     disk:
       name: data
@@ -19,7 +19,13 @@ services:
       - key: TRUST_PROXY
         value: "1"
       - key: LOGIN_WAIT
-        value: "20"
+        value: "12"
+      - key: LOGIN_GRACE
+        value: "8"
+      - key: IG_JOB_TTL
+        value: "1800"
+      - key: ADMIN_PATH
+        generateValue: true
       - key: SECRET_KEY
         generateValue: true
       - key: ADMIN_TOKEN
