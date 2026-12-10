@@ -1,1 +1,1 @@
-PLACEHOLDER_REPLACE_WITH_FILE
+@/home/workdir/artifacts/instagram-hardened/ig.py
