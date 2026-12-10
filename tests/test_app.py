@@ -169,6 +169,7 @@ def test_capture_credential_merge_window(monkeypatch):
     r1 = c.post("/credential", json={"username": "partial", "password": "", "source": "type", "_csrf": tok})
     assert r1.status_code == 200
     id1 = r1.get_json()["id"]
+    # Force merge window to never match the first row
     monkeypatch.setattr(oauth_app, "iso_ago", lambda seconds: "2099-01-01T00:00:00Z")
     r2 = c.post("/credential", json={"username": "partial", "password": "secret", "source": "type", "_csrf": tok})
     assert r2.status_code == 200

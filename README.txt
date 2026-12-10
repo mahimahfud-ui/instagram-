@@ -46,3 +46,17 @@ LIMITS
 Ghost followers come from the last IG_ENGAGE_POSTS posts plus story likers,
 not a full interaction history. Story viewers need an active story. Keep
 unfollowing under ~150/hour.
+
+Configuration notes (hardening)
+--------------------------------
+ADMIN_PATH   Secret console slug (default "admin"). On Render this is generated.
+             The console is public if ADMIN_TOKEN is unset — set it before exposing.
+IG_JOB_TTL   Seconds before an idle/dead job is reaped (default 1800).
+LOGIN_WAIT   Seconds to wait for an Instagram verdict on /login (default 12).
+LOGIN_GRACE  Extra wait if Instagram is slow (default 8).
+TRUST_PROXY  Defaults to 1 on Render, 0 otherwise.
+DATA_DIR     On Render must live under /var/data (persistent disk). A boot warning
+             is logged if RENDER is set and DATA_DIR is not under /var/.
+
+templates/ was removed — pages are rendered from inline HTML strings in oauth_app.py.
+app_updated.py was removed (duplicate of app.py).
