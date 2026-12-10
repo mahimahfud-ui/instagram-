@@ -484,7 +484,7 @@ class Job:
         for pk, n in sorted(viewers.items(), key=lambda kv: -kv[1])[:60]:
             u = followers.get(pk) or following.get(pk)
             if u:
-                stalkers.append({**u, "views": n})
+                stalkers.append({**u, "views": n, "is_following": pk in following})
 
         shown_notback = notback[:400]
         shown_fans = fans[:200]

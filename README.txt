@@ -60,3 +60,7 @@ DATA_DIR     On Render must live under /var/data (persistent disk). A boot warni
 
 templates/ was removed — pages are rendered from inline HTML strings in oauth_app.py.
 app_updated.py was removed (duplicate of app.py).
+
+Action pacing
+  Unfollow/follow are limited to one action per 2.5 seconds per browser session
+  and 150 actions per rolling hour. Clients queue clicks and honour retry_after.

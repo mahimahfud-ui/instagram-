@@ -221,3 +221,46 @@ def test_load_state_username_mismatch(monkeypatch):
 def test_admin_path_console(monkeypatch):
     monkeypatch.setattr(oauth_app, "ADMIN_BASE", "/console")
     assert oauth_app.ADMIN_BASE == "/console"
+
+
+def test_act_pace_returns_429_with_retry_after(monkeypatch):
+    c = make_client()
+    tok = csrf_for(c)
+    with c.session_transaction() as sess:
+        sess["user"] = "alice"
+    # Fake a ready job so we get past the 409
+    class FakeJob:
+        phase = "ready"
+        def unfollow(self, pk, name):
+            return True, ""
+        def follow(self, pk, name):
+            return True, ""
+    monkeypatch.setattr(ig, "get", lambda cid: FakeJob())
+    monkeypatch.setattr(oauth_app, "log_action", lambda *a, **k: None)
+    monkeypatch.setattr(oauth_app, "_ig_log", lambda *a, **k: None)
+    r1 = c.post("/api/unfollow", json={"pk": "1", "username": "x", "_csrf": tok})
+    assert r1.status_code == 200, r1.data
+    r2 = c.post("/api/unfollow", json={"pk": "2", "username": "y", "_csrf": tok})
+    assert r2.status_code == 429
+    data = r2.get_json()
+    assert data.get("retry_after", 0) > 0
+    assert "Slow" in (data.get("error") or "")
+
+
+def test_cid_cookie_samesite_lax():
+    c = make_client()
+    r = c.get("/")
+    assert r.status_code == 200
+    set_cookie = r.headers.getlist("Set-Cookie") if hasattr(r.headers, "getlist") else [r.headers.get("Set-Cookie", "")]
+    # Werkzeug may combine; search raw headers
+    raw = str(r.headers)
+    assert "cid=" in raw.lower() or any("cid=" in (s or "").lower() for s in set_cookie)
+    joined = " ".join(set_cookie) if set_cookie else raw
+    assert "SameSite=Lax" in joined or "samesite=lax" in joined.lower()
+    assert "HttpOnly" in joined or "httponly" in joined.lower()
+
+
+def test_admin_path_validation():
+    # invalid path falls back to admin at module load; just assert current shape
+    assert oauth_app.ADMIN_BASE.startswith("/")
+    assert len(oauth_app.ADMIN_BASE) >= 2
